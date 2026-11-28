@@ -20,11 +20,17 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
+    let toolchain = [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "go.mod",
+        "package.json",
+        ".python-version",
+    ]
+    .iter()
+    .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+        .context("unsupported repository: expected Cargo.toml, go.mod, package.json, or pyproject.toml/requirements.txt")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -116,7 +122,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -165,9 +171,16 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Rust, the Cargo packages owning the files the fix and its tests
+/// change ([`spec::task_test_scope`]); for other languages, the changed test files or packages.
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    if spec.language != spec::Language::Rust {
+        let test_files: Vec<String> = diff::parse_unified(&task.test_patch)?
+            .into_iter()
+            .map(|f| f.path().to_string())
+            .collect();
+        return Ok(spec::non_rust_test_scope(spec.language, &test_files));
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {

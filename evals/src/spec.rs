@@ -41,24 +41,46 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
+    #[serde(alias = "js", alias = "ts", alias = "javascript", alias = "typescript")]
+    Node,
+    Go,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
 /// native libraries that crates download at build time (ONNX Runtime via `ort-sys`, for one)
 /// need glibc 2.38+ and GCC 14's C++ runtime.
 pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
+pub const DEFAULT_PYTHON_IMAGE: &str = "python:3.12-slim";
+pub const DEFAULT_NODE_IMAGE: &str = "node:22-bookworm-slim";
+pub const DEFAULT_GO_IMAGE: &str = "golang:1-trixie";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
+/// Proposes a spec from the files at the repo root; `toolchain` is the content of the
+/// language's manifest or version pin (`rust-toolchain.toml`, `package.json`, `go.mod`, or
+/// `.python-version`) when present. `None` for unsupported repos.
 pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
-    if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    if has("Cargo.toml") {
+        return Some(propose_rust(repo, toolchain));
     }
+    if has("go.mod") {
+        return Some(propose_go(repo, toolchain));
+    }
+    if has("package.json") {
+        return Some(propose_node(repo, toolchain));
+    }
+    if has("pyproject.toml") || has("setup.py") || has("setup.cfg") || has("requirements.txt") {
+        return Some(propose_python(repo, toolchain));
+    }
+    None
+}
+
+fn propose_rust(repo: &str, toolchain: Option<&str>) -> EnvSpec {
     let image = toolchain
         .and_then(rust_channel)
         .map(|v| format!("rust:{v}-trixie"))
         .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
-    Some(EnvSpec {
+    EnvSpec {
         repo: repo.to_string(),
         language: Language::Rust,
         toolchain_image: image,
@@ -83,7 +105,144 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
-    })
+    }
+}
+
+fn propose_python(repo: &str, toolchain: Option<&str>) -> EnvSpec {
+    let image = toolchain
+        .and_then(python_version)
+        .map(|v| format!("python:{v}-slim"))
+        .unwrap_or_else(|| DEFAULT_PYTHON_IMAGE.to_string());
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Python,
+        toolchain_image: image,
+        system_packages: Vec::new(),
+        setup: vec![
+            "pip install --no-cache-dir pytest && \
+             if [ -f pyproject.toml ] || [ -f setup.py ]; then \
+               pip install --no-cache-dir -e '.[test,dev]' 2>/dev/null || pip install --no-cache-dir -e .; \
+             fi && \
+             for req in requirements.txt requirements-dev.txt requirements-test.txt requirements/tests.txt; do \
+               if [ -f \"$req\" ]; then pip install --no-cache-dir -r \"$req\"; fi; \
+             done"
+                .into(),
+        ],
+        build_cmd: "pytest --collect-only -q {scope}".into(),
+        test_cmd: "pytest -v -rA {scope}".into(),
+        test_paths: vec![
+            "**/test_*.py".into(),
+            "**/*_test.py".into(),
+            "**/tests/**".into(),
+        ],
+        log_parser: LogParserKind::Pytest,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
+}
+
+fn propose_node(repo: &str, package_json: Option<&str>) -> EnvSpec {
+    let uses_vitest = package_json.is_some_and(|json| json.contains("\"vitest\""));
+    let (test_cmd, log_parser) = if uses_vitest {
+        (
+            "npx vitest run --reporter=verbose {scope}",
+            LogParserKind::Vitest,
+        )
+    } else {
+        ("npx jest --verbose {scope}", LogParserKind::Jest)
+    };
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Node,
+        toolchain_image: DEFAULT_NODE_IMAGE.to_string(),
+        system_packages: Vec::new(),
+        setup: vec!["if [ -f package-lock.json ]; then npm ci; else npm install; fi".into()],
+        build_cmd: "true".into(),
+        test_cmd: test_cmd.into(),
+        test_paths: vec![
+            "**/*.test.js".into(),
+            "**/*.test.ts".into(),
+            "**/*.test.jsx".into(),
+            "**/*.test.tsx".into(),
+            "**/*.spec.js".into(),
+            "**/*.spec.ts".into(),
+            "**/*.spec.jsx".into(),
+            "**/*.spec.tsx".into(),
+            "**/__tests__/**".into(),
+        ],
+        log_parser,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
+}
+
+fn propose_go(repo: &str, go_mod: Option<&str>) -> EnvSpec {
+    let image = go_mod
+        .and_then(go_version)
+        .map(|v| format!("golang:{v}-trixie"))
+        .unwrap_or_else(|| DEFAULT_GO_IMAGE.to_string());
+    EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Go,
+        toolchain_image: image,
+        system_packages: Vec::new(),
+        setup: vec!["go mod download".into()],
+        build_cmd: "go test -run=^$ {scope}".into(),
+        test_cmd: "go test -v -count=1 {scope}".into(),
+        test_paths: vec!["**/*_test.go".into()],
+        log_parser: LogParserKind::Go,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    }
+}
+
+/// The pinned version from `.python-version` (e.g. `3.12` or `3.12.1`).
+pub fn python_version(text: &str) -> Option<String> {
+    let value = text.lines().next()?.trim();
+    let major_minor: Vec<&str> = value.split('.').take(2).collect();
+    if major_minor.len() == 2
+        && major_minor
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(format!("{}.{}", major_minor[0], major_minor[1]))
+    } else {
+        None
+    }
+}
+
+/// The `go 1.xx` directive from `go.mod`.
+pub fn go_version(text: &str) -> Option<String> {
+    let version = text
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("go "))?
+        .trim();
+    let parts: Vec<&str> = version.split('.').take(2).collect();
+    if parts.len() == 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(format!("{}.{}", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+/// Test scope for non-Rust repositories.
+///
+/// Runs the repository's full test suite (`./...` for Go, unscoped for Python/Node) so
+/// `Pristine` never fails when a task introduces a new test file and `PASS_TO_PASS` catches
+/// regressions across the rest of the codebase.
+pub fn non_rust_test_scope(language: Language, _test_files: &[String]) -> Vec<String> {
+    match language {
+        Language::Rust | Language::Python | Language::Node => Vec::new(),
+        Language::Go => vec!["./...".to_string()],
+    }
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -114,7 +273,7 @@ pub fn rust_channel(text: &str) -> Option<String> {
 
 /// Fills `{scope}` in a command.
 pub fn with_scope(cmd: &str, scope: &[String]) -> String {
-    cmd.replace("{scope}", &scope.join(" "))
+    cmd.replace("{scope}", &scope.join(" ")).trim().to_string()
 }
 
 /// Cargo test scope for a set of package names: `-p a -p b`, or `--workspace` when empty.
@@ -321,8 +480,62 @@ mod tests {
     fn proposes_rust_for_cargo_repos() {
         let spec =
             propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
+        assert_eq!(spec.language, Language::Rust);
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
-        assert!(propose("o/r", &["package.json".into()], None).is_none());
+        assert!(propose("o/r", &["README.md".into()], None).is_none());
+    }
+
+    #[test]
+    fn proposes_python_node_and_go_specs() {
+        let py = propose("o/py", &["pyproject.toml".into()], Some("3.11.4\n")).expect("python");
+        assert_eq!(py.language, Language::Python);
+        assert_eq!(py.toolchain_image, "python:3.11-slim");
+        assert_eq!(py.log_parser, LogParserKind::Pytest);
+        assert_eq!(py.test_cmd, "pytest -v -rA {scope}");
+
+        let jest = propose(
+            "o/js",
+            &["package.json".into()],
+            Some(r#"{"devDependencies":{"jest":"^29.0.0"}}"#),
+        )
+        .expect("jest");
+        assert_eq!(jest.language, Language::Node);
+        assert_eq!(jest.log_parser, LogParserKind::Jest);
+        assert_eq!(jest.test_cmd, "npx jest --verbose {scope}");
+
+        let vitest = propose(
+            "o/ts",
+            &["package.json".into()],
+            Some(r#"{"devDependencies":{"vitest":"^2.0.0"}}"#),
+        )
+        .expect("vitest");
+        assert_eq!(vitest.language, Language::Node);
+        assert_eq!(vitest.log_parser, LogParserKind::Vitest);
+        assert_eq!(vitest.test_cmd, "npx vitest run --reporter=verbose {scope}");
+
+        let go = propose(
+            "o/go",
+            &["go.mod".into()],
+            Some("module o/go\n\ngo 1.23.2\n"),
+        )
+        .expect("go");
+        assert_eq!(go.language, Language::Go);
+        assert_eq!(go.toolchain_image, "golang:1.23-trixie");
+        assert_eq!(go.log_parser, LogParserKind::Go);
+        assert_eq!(go.test_cmd, "go test -v -count=1 {scope}");
+    }
+
+    #[test]
+    fn non_rust_test_scope_runs_suite_for_regression_coverage() {
+        assert_eq!(
+            non_rust_test_scope(
+                Language::Go,
+                &["pkg/a/a_test.go".into(), "root_test.go".into()]
+            ),
+            vec!["./..."]
+        );
+        assert!(non_rust_test_scope(Language::Python, &["tests/test_a.py".into()]).is_empty());
+        assert!(non_rust_test_scope(Language::Node, &["src/a.test.ts".into()]).is_empty());
     }
 
     #[test]

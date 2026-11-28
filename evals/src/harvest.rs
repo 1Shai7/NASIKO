@@ -183,10 +183,12 @@ fn one_task(
 
 /// The linked commits' full diff (`first.parent..last`), split into fix and test files.
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+    split_for(full_diff, &TestPathRules::all_languages())
+}
+
+/// The linked commits' full diff split using explicit test-path rules.
+pub fn split_for(full_diff: &str, rules: &TestPathRules) -> Result<SplitPatch, DiffError> {
+    Ok(diff::split_tests(diff::parse_unified(full_diff)?, rules))
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
@@ -275,17 +277,43 @@ fn in_tests_folder(path: &str) -> bool {
     path.starts_with("tests/") || path.contains("/tests/")
 }
 
-/// `…/tests/<name>.rs` or `…/tests/<name>/main.rs`.
+/// `…/tests/<name>.rs`, `…/tests/<name>/main.rs`, or a Python/JS/TS/Go test file under `tests/`.
 fn is_test_target(path: &str) -> bool {
     let rest = match path.rsplit_once("tests/") {
         Some((before, rest)) if before.is_empty() || before.ends_with('/') => rest,
         _ => return false,
     };
-    match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [file] => file.ends_with(".rs"),
-        [_, "main.rs"] => true,
-        _ => false,
+    let parts: Vec<&str> = rest.split('/').collect();
+    if let [file] = parts.as_slice()
+        && file.ends_with(".rs")
+    {
+        return true;
     }
+    if let [_, "main.rs"] = parts.as_slice() {
+        return true;
+    }
+    let Some(file) = parts.last().copied() else {
+        return false;
+    };
+    (file.starts_with("test_") && file.ends_with(".py"))
+        || file.ends_with("_test.py")
+        || file.ends_with("_test.go")
+        || is_js_test_file(file)
+}
+
+fn is_js_test_file(file: &str) -> bool {
+    [
+        ".test.js",
+        ".test.ts",
+        ".test.jsx",
+        ".test.tsx",
+        ".spec.js",
+        ".spec.ts",
+        ".spec.jsx",
+        ".spec.tsx",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext))
 }
 
 /// Adds an attribute whose last path segment names a test: `#[test]`, `#[tokio::test]`,
@@ -616,6 +644,21 @@ mod tests {
             "tests/budgets/helpers.rs",
             "\n",
             "fn h() {}\n"
+        )));
+        assert!(has_tests(&only(
+            "tests/test_router.py",
+            "\n",
+            "def test_ok(): pass\n"
+        )));
+        assert!(has_tests(&only(
+            "tests/unit/math.test.ts",
+            "\n",
+            "test('ok', () => {})\n"
+        )));
+        assert!(!has_tests(&only(
+            "tests/conftest.py",
+            "\n",
+            "import pytest\n"
         )));
     }
 

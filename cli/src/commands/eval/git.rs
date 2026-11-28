@@ -159,10 +159,20 @@ impl Repo {
     }
 
     /// Writes `git archive <sha>` (a tar of the tree, no history) to `out`.
+    /// Forces LF line endings because the tar is unpacked inside Linux containers.
     pub fn archive(&self, sha: &str, out: &Path) -> Result<()> {
         let out_arg = format!("--output={}", out.display());
-        self.git(&["archive", "--format=tar", &out_arg, sha])
-            .map(|_| ())
+        self.git(&[
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "archive",
+            "--format=tar",
+            &out_arg,
+            sha,
+        ])
+        .map(|_| ())
     }
 
     /// The Cargo package that owns `path` at a commit, and its `Cargo.toml`: the `[package]

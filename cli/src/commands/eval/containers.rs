@@ -176,6 +176,16 @@ impl Default for DockerCli {
     }
 }
 
+fn push_mount_args(args: &mut Vec<String>, mounts: &[Mount]) {
+    for m in mounts {
+        let mode = if m.read_only { ":ro" } else { "" };
+        let host = m.host.to_string_lossy();
+        let host = host.strip_prefix(r"\\?\").unwrap_or(&host);
+        args.push("-v".into());
+        args.push(format!("{host}:{}{mode}", m.container));
+    }
+}
+
 /// The `docker run` arguments for a job (without the binary), detached.
 pub fn run_args(job: &JobSpec) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -201,11 +211,7 @@ pub fn run_args(job: &JobSpec) -> Vec<String> {
             Network::Named(n) => n.clone(),
         },
     ];
-    for m in &job.mounts {
-        let mode = if m.read_only { ":ro" } else { "" };
-        args.push("-v".into());
-        args.push(format!("{}:{}{mode}", m.host.display(), m.container));
-    }
+    push_mount_args(&mut args, &job.mounts);
     for (k, v) in &job.env {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
@@ -318,11 +324,7 @@ impl Containers for DockerCli {
             "--label".into(),
             format!("{LABEL_KEY}={}", svc.label),
         ];
-        for m in &svc.mounts {
-            let mode = if m.read_only { ":ro" } else { "" };
-            args.push("-v".into());
-            args.push(format!("{}:{}{mode}", m.host.display(), m.container));
-        }
+        push_mount_args(&mut args, &svc.mounts);
         args.push(svc.image.clone());
         args.extend(svc.cmd.iter().cloned());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
