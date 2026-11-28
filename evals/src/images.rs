@@ -42,18 +42,28 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
     let mut packages = vec!["git", "ca-certificates", "curl", "ripgrep"];
     packages.extend(spec.system_packages.iter().map(String::as_str));
     let cargo = if is_cargo(spec) { CARGO_LEAN_ENV } else { "" };
+    let node_install = if spec.toolchain_image.starts_with("node:") {
+        format!(
+            "RUN npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
+    } else {
+        format!(
+            "# Node and opencode, as in the platform's OpenCode harness image.\n\
+             COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
+             COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
+             RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
+    };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
-         # Node and opencode, as in the platform's OpenCode harness image.\n\
-         COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
-         COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
-         RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n\
+         {node_install}\
          ENV OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 \\\n    OPENCODE_DISABLE_DEFAULT_PLUGINS=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \\\n    OPENCODE_DISABLE_PROJECT_CONFIG=1\n\
          {cargo}",
         toolchain = spec.toolchain_image,
         packages = packages.join(" "),
-        version = opencode_version(),
     )
 }
 

@@ -132,6 +132,54 @@ impl TestPathRules {
         ])
     }
 
+    /// Default test-path rules for a Python repository.
+    pub fn python_default() -> Self {
+        Self::from_globs(&[
+            "**/test_*.py".to_string(),
+            "**/*_test.py".to_string(),
+            "**/tests/**".to_string(),
+        ])
+    }
+
+    /// Default test-path rules for a JS/TS repository.
+    pub fn node_default() -> Self {
+        Self::from_globs(&[
+            "**/*.test.js".to_string(),
+            "**/*.test.ts".to_string(),
+            "**/*.test.jsx".to_string(),
+            "**/*.test.tsx".to_string(),
+            "**/*.spec.js".to_string(),
+            "**/*.spec.ts".to_string(),
+            "**/*.spec.jsx".to_string(),
+            "**/*.spec.tsx".to_string(),
+            "**/__tests__/**".to_string(),
+        ])
+    }
+
+    /// Default test-path rules for a Go repository.
+    pub fn go_default() -> Self {
+        Self::from_globs(&["**/*_test.go".to_string()])
+    }
+
+    /// Default test-path rules for one language.
+    pub fn for_language(language: crate::spec::Language) -> Self {
+        match language {
+            crate::spec::Language::Rust => Self::rust_default(),
+            crate::spec::Language::Python => Self::python_default(),
+            crate::spec::Language::Node => Self::node_default(),
+            crate::spec::Language::Go => Self::go_default(),
+        }
+    }
+
+    /// Combined test-path rules across all supported languages.
+    pub fn all_languages() -> Self {
+        let mut patterns = Self::rust_default().patterns;
+        patterns.extend(Self::python_default().patterns);
+        patterns.extend(Self::node_default().patterns);
+        patterns.extend(Self::go_default().patterns);
+        Self { patterns }
+    }
+
     pub fn is_test(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.is_match(path))
     }
@@ -180,11 +228,13 @@ pub fn split_tests(files: Vec<FileDiff>, rules: &TestPathRules) -> SplitPatch {
             split.test.push(file);
             continue;
         }
-        if file.added.iter().any(|l| {
-            INLINE_TEST_MARKERS
-                .iter()
-                .any(|m| l.trim_start().starts_with(m))
-        }) {
+        if file.path().ends_with(".rs")
+            && file.added.iter().any(|l| {
+                INLINE_TEST_MARKERS
+                    .iter()
+                    .any(|m| l.trim_start().starts_with(m))
+            })
+        {
             split.mixed.push(file.path().to_string());
         }
         split.gold.push(file);
@@ -254,5 +304,18 @@ new file mode 100644
     fn rejects_non_diff_text() {
         assert!(parse_unified("hello\n").is_err());
         assert_eq!(parse_unified("").expect("empty is fine"), vec![]);
+    }
+
+    #[test]
+    fn matches_python_node_and_go_test_paths() {
+        let all = TestPathRules::all_languages();
+        assert!(all.is_test("tests/test_router.py"));
+        assert!(all.is_test("pkg/math_test.py"));
+        assert!(!all.is_test("pkg/math.py"));
+        assert!(all.is_test("src/utils.test.ts"));
+        assert!(all.is_test("src/__tests__/app.tsx"));
+        assert!(!all.is_test("src/app.ts"));
+        assert!(all.is_test("internal/store/store_test.go"));
+        assert!(!all.is_test("internal/store/store.go"));
     }
 }
